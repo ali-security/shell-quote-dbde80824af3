@@ -1,10 +1,21 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'test files to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
+        type: string
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -19,10 +30,11 @@ jobs:
   latest:
     needs: [matrix]
     name: 'latest majors'
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
         exclude:
           - os: windows-latest
@@ -50,31 +62,32 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    # setup-node ships only node.exe (no npm) for old majors on Windows, and npm's
+    # self-upgrade to npm@6 fails there, so install the dev dependencies with a
+    # current node first and then switch to the matrix node to run the tests.
+    - name: Use Node.js 23 to install dependencies
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '23'
       if: matrix.os == 'windows-latest'
-
-    - name: upgrade npm
-      run: npm install -g npm@6
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
+    timeout-minutes: 30
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -97,10 +110,10 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    - name: Use Node.js 23 to install dependencies
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '23'
       if: matrix.os == 'windows-latest'
 
     - run: npm install
@@ -108,12 +121,99 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  node-0_4:
+    name: 'node 0.4 (compiled from source on centos 7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Use Node.js 23 (installs the dev dependencies npm cannot fetch on node 0.4)
+      uses: actions/setup-node@v4
+      with:
+        node-version: '23'
+        cache: npm
+        cache-dependency-path: package.json
+
+    - run: npm install
+
+    - name: cache node 0.4 build
+      id: node04-cache
+      uses: actions/cache@v4
+      with:
+        path: node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: compile node 0.4.12 from source on centos 7
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p node04
+        docker run --rm -v "$PWD/node04:/out" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12
+          ./configure --prefix=/opt/node04
+          make -j"$(nproc)"
+          make install
+          cp /opt/node04/bin/node /out/node
+        '
+
+    # tape@5's CLI (bin/tape) uses `import` as an unquoted object key, which the
+    # node 0.4 parser rejects; its library runs fine there. Each test file is a
+    # standalone tape harness, so node 0.4 runs them one by one.
+    - name: 'tape on node 0.4'
+      env:
+        TEST_FILTER: ${{ inputs.test-filter }}
+      run: |
+        docker run --rm -e TEST_FILTER -v "$PWD:/src" -w /src centos:7 bash -ec '
+          ./node04/node -v
+          files="${TEST_FILTER:-$(ls test/*.js)}"
+          for f in $files; do
+            echo "=== node 0.4: $f"
+            ./node04/node "$f"
+          done
+          echo "=== node 0.4: all test files passed"
+        '
+
+  pack:
+    name: 'npm pack (node 23.3.0, npm 10.9.0)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+        cache: npm
+        cache-dependency-path: package.json
+
+    - run: npm install
+
+    - run: npm i -g npm@10.9.0
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: shell-quote-tgz
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
-    needs: [latest, nonlatest]
+    needs: [latest, nonlatest, node-0_4]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - run: 'echo tests completed'
